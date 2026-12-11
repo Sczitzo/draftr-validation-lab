@@ -1,0 +1,42 @@
+name: Defender readiness
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  readiness:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - name: Read Defender readiness metadata
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          function Get-DraftLabGate([hashtable]$v) {
+              $reasons = [System.Collections.Generic.List[string]]::new()
+              if (-not $v.HostedWindows) { $reasons.Add('not an approved fresh GitHub-hosted Windows Server runner') }
+              if (-not $v.NormalAV) { $reasons.Add('Defender is not in normal active real-time mode') }
+              if (-not $v.FreshSignatures) { $reasons.Add('Defender definitions are missing, stale, or future-dated') }
+              if (-not $v.NoBroadExclusions) { $reasons.Add('the lab volume or file type has a broad exclusion') }
+              [pscustomobject]@{readyForHarmlessControl=($reasons.Count -eq 0); reasons=$reasons.ToArray(); authorizedToStageSamples=$false}
+          }
+          $hosted=($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted' -and $env:ImageOS -match '(^|-)win(2025|25)(-|$)')
+          if(-not $hosted){throw 'This readiness check only runs in the specified disposable GitHub Windows job.'}
+          if(-not $env:RUNNER_TEMP){throw 'Runner workspace is unavailable'}
+          $tmp=[IO.Path]::GetFullPath($env:RUNNER_TEMP)
+          $drive=[IO.Path]::GetPathRoot($tmp).TrimEnd('\').ToLowerInvariant()
+          $status=Get-MpComputerStatus
+          if($null -eq $status){throw 'Defender status is unavailable'}
+          $pref=Get-MpPreference
+          $sig=[datetime]$status.AntivirusSignatureLastUpdated
+          $hrs=([datetime]::Now-$sig).TotalHours
+          $excluded=$false
+          foreach($p in @($pref.ExclusionPath)){
+              if(-not $p){continue}
+              $norm=[Environment]::ExpandEnvironmentVariables($p).TrimEnd('\').ToLowerInvariant()
+              if($norm -eq $drive -or $tmp.ToLowerInvariant().StartsWith($norm+'\') -or $norm.Contains('*') -or $norm.Contains('?')){$excluded=$true}
+          }
+          foreach($ex in @($pref.ExclusionExtension)){if($ex -and $ex.TrimStart('.').ToLowerInvariant() -in @('exe','com','txt','*')){$excluded=$true}}
+          $ready=Get-DraftLabGate @{HostedWindows=$hosted;NormalAV=($status.AntivirusEnabled -and $status.RealTimeProtectionEnabled -and $status.AMRunningMode -eq 'Normal');FreshSignatures=($hrs -ge 0 -and $hrs -le 24);NoBroadExclusions=(-not $excluded)}
+          [pscustomobject]@{image=$env:ImageVersion;engine=$status.AMEngineVersion;platform=$status.AMProductVersion;definitions=$status.AntivirusSignatureVersion;gate=$ready}|ConvertTo-Json -Depth 4
+          if(-not $ready.readyForHarmlessControl){exit 2}
+          'Metadata preflight only. A verified positive/negative control and effective-path check are still required. Do not stage suspect files.'
